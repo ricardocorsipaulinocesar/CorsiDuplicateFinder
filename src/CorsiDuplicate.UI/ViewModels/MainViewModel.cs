@@ -1353,7 +1353,9 @@ public partial class MainViewModel : ObservableObject
     /// <summary>Regroups from memory and refreshes the results. With <paramref name="onlyFolder"/>
     /// only that folder is regrouped and replaced in place (what a finished scan of that folder
     /// needs); otherwise every folder is rebuilt (the similarity threshold changed).</summary>
-    private async Task RebuildResultsFromMemoryAsync(string? onlyFolder = null)
+    /// <param name="onlyIfChanged">With <paramref name="onlyFolder"/>: leave the screen alone when
+    /// the new grouping is the one already shown (rebuilding the rows is expensive).</param>
+    private async Task RebuildResultsFromMemoryAsync(string? onlyFolder = null, bool onlyIfChanged = false)
     {
         var myVersion = Interlocked.Increment(ref _regroupRequestVersion);
         if (onlyFolder is null)
@@ -1380,7 +1382,14 @@ public partial class MainViewModel : ObservableObject
         {
             // A full regroup asks again for every folder, with the new threshold.
             CancelPeopleAnalysis();
+            _fullRegroupCount++;
         }
+
+        // Taken before grouping, which rewrites the match percentages of the same items.
+        var shownBefore = onlyIfChanged && onlyFolder is not null ? ShownSignature(onlyFolder) : null;
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        AppLogger.Info(nameof(MainViewModel), nameof(RebuildResultsFromMemoryAsync),
+            $"Grouping {snapshot.Sum(f => f.Items.Count)} file(s) in {snapshot.Count} folder(s) at {threshold:0}%.");
 
         List<(string FolderPath, List<DuplicateGroup> Groups, int ItemCount)> perFolder;
         var pendingPeople = new List<(string Folder, List<MediaItem> Photos)>();
@@ -1421,6 +1430,10 @@ public partial class MainViewModel : ObservableObject
             IsRegrouping = false;
         }
 
+        AppLogger.Info(nameof(MainViewModel), nameof(RebuildResultsFromMemoryAsync),
+            $"Grouped in {timer.ElapsedMilliseconds} ms: {perFolder.Sum(f => f.Groups.Count)} set(s), "
+            + $"{perFolder.Sum(f => f.Groups.Sum(g => g.Items.Count))} row(s).");
+
         if (myVersion != _regroupRequestVersion)
         {
             // Stale by the time grouping finished — a newer request will apply its own results.
@@ -1455,7 +1468,14 @@ public partial class MainViewModel : ObservableObject
             }
         }
 
-        if (onlyFolder is null)
+        timer.Restart();
+        if (shownBefore is not null && shownBefore == Signature(perFolder.SelectMany(f => f.Groups)
+                .Select(g => g.Items.Select(i => (i.FullPath, i.SimilarityToReferencePercent)))))
+        {
+            AppLogger.Info(nameof(MainViewModel), nameof(RebuildResultsFromMemoryAsync),
+                $"'{onlyFolder}': same sets as on screen, nothing to rebuild.");
+        }
+        else if (onlyFolder is null)
         {
             _fullRebuildPending = false;
 
@@ -1493,14 +1513,38 @@ public partial class MainViewModel : ObservableObject
 
         Selection.Recompute(FolderResults.SelectMany(f => f.Groups).SelectMany(g => g.Items).Distinct());
         OnPropertyChanged(nameof(HasAnyResults));
+        AppLogger.Info(nameof(MainViewModel), nameof(RebuildResultsFromMemoryAsync),
+            $"Results list updated in {timer.ElapsedMilliseconds} ms.");
 
         // The results are already on screen; if some people detection can still change them,
-        // run it and group again (the second pass finds those photos already analysed).
-        if (pendingPeople.Count > 0 && await AnalyzePeopleAsync(pendingPeople) && myVersion == _regroupRequestVersion)
+        // run it and group those folders again, touching the screen only where the sets changed.
+        var fullRegroups = _fullRegroupCount;
+        if (pendingPeople.Count > 0 && await AnalyzePeopleAsync(pendingPeople))
         {
-            await RebuildResultsFromMemoryAsync(onlyFolder);
+            foreach (var (folder, _) in pendingPeople)
+            {
+                if (fullRegroups != _fullRegroupCount)
+                {
+                    break; // the slider moved: the newer regroup covers every folder
+                }
+
+                await RebuildResultsFromMemoryAsync(folder, onlyIfChanged: true);
+            }
         }
     }
+
+    private int _fullRegroupCount;
+
+    /// <summary>The Sets a folder shows now, in a form that can be compared with a new grouping.</summary>
+    private string ShownSignature(string folderPath) => Signature(FolderResults
+        .Where(f => string.Equals(f.Path, folderPath, StringComparison.OrdinalIgnoreCase))
+        .SelectMany(f => f.Groups)
+        .Select(g => g.Items.Select(i => (i.Model.FullPath, i.Model.SimilarityToReferencePercent))));
+
+    private static string Signature(IEnumerable<IEnumerable<(string Path, double Percent)>> sets) =>
+        string.Join("\n", sets
+            .Select(set => string.Join("|", set.Select(i => $"{i.Path}:{i.Percent:0.0}").Order(StringComparer.Ordinal)))
+            .Order(StringComparer.Ordinal));
 
     private void CancelPeopleAnalysis()
     {
@@ -1525,6 +1569,9 @@ public partial class MainViewModel : ObservableObject
 
             var total = pending.Sum(p => p.Photos.Count);
             var before = 0;
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            AppLogger.Info(nameof(MainViewModel), nameof(AnalyzePeopleAsync),
+                $"Looking for people in {total} photo(s) of {pending.Count} folder(s).");
             foreach (var (folder, photos) in pending)
             {
                 var offset = before;
@@ -1536,10 +1583,13 @@ public partial class MainViewModel : ObservableObject
                 await Task.Run(() => _scanPipeline.AnalyzePeopleAsync(folder, photos, progress, token), token);
                 before += photos.Count;
             }
+            AppLogger.Info(nameof(MainViewModel), nameof(AnalyzePeopleAsync),
+                $"People analysis of {total} photo(s) finished in {timer.ElapsedMilliseconds} ms.");
             return true;
         }
         catch (OperationCanceledException) when (!scanToken.IsCancellationRequested)
         {
+            AppLogger.Info(nameof(MainViewModel), nameof(AnalyzePeopleAsync), "People analysis replaced by a newer regroup.");
             return false;
         }
         finally

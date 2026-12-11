@@ -28,7 +28,10 @@ public partial class App : Application
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
 
         AppLogger.Info(nameof(App), nameof(OnStartup), "Application starting.");
+        _watchdog = new UiFreezeWatchdog(Dispatcher);
     }
+
+    private UiFreezeWatchdog? _watchdog;
 
     private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
