@@ -55,7 +55,7 @@ public static class CombinedSimilarityScorer
     /// the same place could get 100% from ORB alone (every match fits one homography) and showed
     /// up as "duplicates" with the slider at 100%.
     /// </summary>
-    private const double RescueCeiling = 89.0;
+    public const double RescueCeiling = 89.0;
 
     private const double PersonCorroborationBoost = 10.0;
 

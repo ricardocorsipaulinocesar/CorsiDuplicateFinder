@@ -63,9 +63,15 @@ public sealed class ScanCacheStore
         {
             entries.AddRange(alsoKeep);
         }
+        // Grava num arquivo temporário e só depois substitui: fechar o app no meio da gravação
+        // não estraga o cache anterior.
         var file = CacheFilePath(folderPath);
-        using var stream = File.Create(file);
-        JsonSerializer.Serialize(stream, entries, JsonOptions);
+        var temp = file + ".tmp";
+        using (var stream = File.Create(temp))
+        {
+            JsonSerializer.Serialize(stream, entries, JsonOptions);
+        }
+        File.Move(temp, file, overwrite: true);
     }
 
     public static string CacheKey(string path, long size, DateTime lastWriteUtc) =>

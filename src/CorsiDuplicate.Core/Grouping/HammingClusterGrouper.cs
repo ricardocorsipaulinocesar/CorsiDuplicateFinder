@@ -36,6 +36,10 @@ public sealed class HammingClusterGrouper : IGroupingStrategy
     {
         _structuralMatcher?.ClearCache();
 
+        // A comparação de estrutura (ORB) é a mais cara e nunca passa de RescueCeiling: acima
+        // desse limite ela não muda o resultado, então nem é executada.
+        var structural = thresholdPercent > CombinedSimilarityScorer.RescueCeiling ? null : _structuralMatcher;
+
         // Best quality first, so the reference of every group is its best copy.
         var order = Enumerable.Range(0, items.Count)
             .OrderByDescending(i => QualityScorer.Score(items[i]))
@@ -64,7 +68,8 @@ public sealed class HammingClusterGrouper : IGroupingStrategy
                     continue;
                 }
 
-                var similarity = Similarity(items[candidateIndex], reference);
+                var similarity = CombinedSimilarityScorer.Similarity(
+                    items[candidateIndex], reference, _histogramComparer, structural);
                 if (similarity >= thresholdPercent)
                 {
                     memberIndices.Add(candidateIndex);
@@ -94,7 +99,4 @@ public sealed class HammingClusterGrouper : IGroupingStrategy
 
         return groups;
     }
-
-    private double Similarity(MediaItem a, MediaItem b) =>
-        CombinedSimilarityScorer.Similarity(a, b, _histogramComparer, _structuralMatcher);
 }

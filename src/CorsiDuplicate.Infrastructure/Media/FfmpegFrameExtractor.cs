@@ -124,12 +124,19 @@ public sealed class FfmpegFrameExtractor
             };
 
             startInfo.ArgumentList.Add("-y");
-            startInfo.ArgumentList.Add("-i");
-            startInfo.ArgumentList.Add(inputPath);
-            for (var i = 0; i < timestamps.Count; i++)
+            // "-ss" antes de cada "-i": o ffmpeg salta direto para o ponto pedido, em vez de
+            // decodificar o vídeo desde o início até lá (o arquivo é aberto uma vez por quadro).
+            foreach (var timestamp in timestamps)
             {
                 startInfo.ArgumentList.Add("-ss");
-                startInfo.ArgumentList.Add(timestamps[i].TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture));
+                startInfo.ArgumentList.Add(timestamp.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture));
+                startInfo.ArgumentList.Add("-i");
+                startInfo.ArgumentList.Add(inputPath);
+            }
+            for (var i = 0; i < timestamps.Count; i++)
+            {
+                startInfo.ArgumentList.Add("-map");
+                startInfo.ArgumentList.Add($"{i}:v:0");
                 startInfo.ArgumentList.Add("-frames:v");
                 startInfo.ArgumentList.Add("1");
                 startInfo.ArgumentList.Add("-q:v");

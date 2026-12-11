@@ -67,44 +67,91 @@ public sealed class ScanPipeline : IDisposable
             (files[i].Kind == MediaKind.Photo ? photoIndices : videoIndices).Add(i);
         }
 
-        await Parallel.ForEachAsync(
-            photoIndices,
-            new ParallelOptions
+        // Salva o que já foi extraído a cada 30 s e também quando o scan é parado, para não
+        // refazer o trabalho da pasta na próxima vez. Entradas antigas ainda não revisitadas
+        // continuam no cache.
+        var saveGate = new object();
+        var lastSave = Environment.TickCount64;
+        void SaveCheckpoint()
+        {
+            var ready = results.Where(r => r is not null).Select(r => r!).ToList();
+            var paths = ready.Select(r => r.FullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            try
             {
-                // Leave one core free so the UI thread isn't starved of CPU time
-                // while this CPU-bound pass (OpenCV/ONNX) is running.
-                MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount - 1),
-                CancellationToken = cancellationToken
-            },
-            async (i, ct) =>
+                _cache.Save(folderPath, ready, cached.Values.Where(c => !paths.Contains(c.FullPath)).ToList());
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                var (path, kind) = files[i];
-                results[i] = await ExtractOrLogAsync(
-                    path, kind, cached, ct, _imageReader, _histogramComparer, _videoMetadataReader, _frameExtractor,
-                    _faceRecognizer, _personDetector, _personClusterStore, folderPath, collidingSizes);
-                var d = Interlocked.Increment(ref done);
-                progress?.Report(new ScanProgress(d, files.Count));
-            });
+                AppLogger.Error(nameof(ScanPipeline), nameof(ScanFolderAsync), $"Could not save partial cache of '{folderPath}'.", ex);
+            }
+        }
+        void SaveIfDue()
+        {
+            if (Environment.TickCount64 - Interlocked.Read(ref lastSave) < 30_000 || !Monitor.TryEnter(saveGate))
+            {
+                return;
+            }
+            try
+            {
+                SaveCheckpoint();
+                Interlocked.Exchange(ref lastSave, Environment.TickCount64);
+            }
+            finally
+            {
+                Monitor.Exit(saveGate);
+            }
+        }
 
-        await Parallel.ForEachAsync(
-            videoIndices,
-            new ParallelOptions
-            {
-                MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2),
-                CancellationToken = cancellationToken
-            },
-            async (i, ct) =>
-            {
-                var (path, kind) = files[i];
-                results[i] = await ExtractOrLogAsync(
-                    path, kind, cached, ct, _imageReader, _histogramComparer, _videoMetadataReader, _frameExtractor,
-                    _faceRecognizer, _personDetector, _personClusterStore, folderPath, collidingSizes);
-                var d = Interlocked.Increment(ref done);
-                progress?.Report(new ScanProgress(d, files.Count));
-            });
+        List<MediaItem> items;
+        try
+        {
+            await Parallel.ForEachAsync(
+                photoIndices,
+                new ParallelOptions
+                {
+                    // Leave one core free so the UI thread isn't starved of CPU time
+                    // while this CPU-bound pass (OpenCV/ONNX) is running.
+                    MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount - 1),
+                    CancellationToken = cancellationToken
+                },
+                async (i, ct) =>
+                {
+                    var (path, kind) = files[i];
+                    results[i] = await ExtractOrLogAsync(
+                        path, kind, cached, ct, _imageReader, _histogramComparer, _videoMetadataReader, _frameExtractor,
+                        _faceRecognizer, _personDetector, _personClusterStore, folderPath, collidingSizes);
+                    var d = Interlocked.Increment(ref done);
+                    progress?.Report(new ScanProgress(d, files.Count));
+                    SaveIfDue();
+                });
 
-        var items = results.Where(r => r is not null).Select(r => r!).ToList();
-        await AttachSceneFingerprintsAsync(items, folderPath, progress, cancellationToken);
+            await Parallel.ForEachAsync(
+                videoIndices,
+                new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2),
+                    CancellationToken = cancellationToken
+                },
+                async (i, ct) =>
+                {
+                    var (path, kind) = files[i];
+                    results[i] = await ExtractOrLogAsync(
+                        path, kind, cached, ct, _imageReader, _histogramComparer, _videoMetadataReader, _frameExtractor,
+                        _faceRecognizer, _personDetector, _personClusterStore, folderPath, collidingSizes);
+                    var d = Interlocked.Increment(ref done);
+                    progress?.Report(new ScanProgress(d, files.Count));
+                    SaveIfDue();
+                });
+
+            items = results.Where(r => r is not null).Select(r => r!).ToList();
+            await AttachSceneFingerprintsAsync(items, folderPath, progress, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            SaveCheckpoint();
+            throw;
+        }
+
         // A videos-only scan keeps the folder's cached photo entries, so switching back to
         // "All" doesn't re-extract every photo.
         var keptPhotos = videosOnly
