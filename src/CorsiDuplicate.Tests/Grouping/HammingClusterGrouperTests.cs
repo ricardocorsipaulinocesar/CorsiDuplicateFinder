@@ -85,4 +85,21 @@ public class HammingClusterGrouperTests
         Assert.True(group.Items.All(i => i.SimilarityToReferencePercent >= 90.0),
             "every group member's match to the reference must be at or above the threshold");
     }
+
+    [Theory]
+    [InlineData(80, 2)] // 75% parecidas: o bônus de 10 pontos alcança 80%
+    [InlineData(86, 0)] // nem com o bônus chega a 86%
+    [InlineData(90, 0)] // o bônus nunca passa de 89%
+    public void Asks_for_people_only_when_it_can_change_the_result(double threshold, int expected)
+    {
+        var a = MakeItem("a.jpg", new ulong[] { 0UL });
+        var b = MakeItem("b.jpg", new ulong[] { 0xFFFFUL }); // 16 bits diferentes -> 75%
+        a.PeoplePending = true;
+        b.PeoplePending = true;
+
+        var needPeople = new HashSet<MediaItem>();
+        new HammingClusterGrouper().Group(new[] { a, b }, threshold, needPeople);
+
+        Assert.Equal(expected, needPeople.Count);
+    }
 }

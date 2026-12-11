@@ -32,7 +32,8 @@ public sealed class HammingClusterGrouper : IGroupingStrategy
         _structuralMatcher = structuralMatcher;
     }
 
-    public List<DuplicateGroup> Group(IReadOnlyList<MediaItem> items, double thresholdPercent)
+    public List<DuplicateGroup> Group(IReadOnlyList<MediaItem> items, double thresholdPercent,
+        ICollection<MediaItem>? needPeople = null)
     {
         _structuralMatcher?.ClearCache();
 
@@ -70,6 +71,19 @@ public sealed class HammingClusterGrouper : IGroupingStrategy
 
                 var similarity = CombinedSimilarityScorer.Similarity(
                     items[candidateIndex], reference, _histogramComparer, structural);
+                if (needPeople is not null
+                    && CombinedSimilarityScorer.NeedsPeople(items[candidateIndex], reference, similarity, thresholdPercent))
+                {
+                    if (items[candidateIndex].PeoplePending)
+                    {
+                        needPeople.Add(items[candidateIndex]);
+                    }
+                    if (reference.PeoplePending)
+                    {
+                        needPeople.Add(reference);
+                    }
+                }
+
                 if (similarity >= thresholdPercent)
                 {
                     memberIndices.Add(candidateIndex);

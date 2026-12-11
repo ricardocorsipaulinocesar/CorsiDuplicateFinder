@@ -74,6 +74,21 @@ public sealed class ScanCacheStore
         File.Move(temp, file, overwrite: true);
     }
 
+    /// <summary>Rewrites the entries of these items, leaving the rest of the folder's cache as it is.</summary>
+    public void Update(string folderPath, IEnumerable<MediaItem> items)
+    {
+        var entries = Load(folderPath);
+        foreach (var item in items)
+        {
+            var key = CacheKey(item.FullPath, item.SizeBytes, item.LastWriteUtc);
+            if (entries.ContainsKey(key))
+            {
+                entries[key] = CachedMediaItem.FromMediaItem(item);
+            }
+        }
+        Save(folderPath, Array.Empty<MediaItem>(), entries.Values);
+    }
+
     public static string CacheKey(string path, long size, DateTime lastWriteUtc) =>
         $"{path.ToLowerInvariant()}|{size}|{lastWriteUtc.Ticks}";
 }
@@ -99,6 +114,9 @@ public sealed class CachedMediaItem
     public List<float[]>? FaceEmbeddings { get; init; }
     public List<float[]>? BodyEmbeddings { get; init; }
 
+    // Falso nos caches antigos, onde a detecção sempre rodava na leitura do arquivo.
+    public bool PeoplePending { get; init; }
+
     public MediaItem ToMediaItem() => new()
     {
         FullPath = FullPath,
@@ -118,7 +136,8 @@ public sealed class CachedMediaItem
         AudioBitRateBps = AudioBitRateBps,
         FrameOrientationHashes = FrameOrientationHashes,
         Faces = FaceEmbeddings?.Select(e => new CorsiDuplicate.Core.Persons.FaceDetection { Embedding = e }).ToList(),
-        Bodies = BodyEmbeddings?.Select(e => new CorsiDuplicate.Core.Persons.PersonDetection { Embedding = e }).ToList()
+        Bodies = BodyEmbeddings?.Select(e => new CorsiDuplicate.Core.Persons.PersonDetection { Embedding = e }).ToList(),
+        PeoplePending = PeoplePending
     };
 
     public static CachedMediaItem FromMediaItem(MediaItem item) => new()
@@ -140,6 +159,7 @@ public sealed class CachedMediaItem
         AudioBitRateBps = item.AudioBitRateBps,
         FrameOrientationHashes = item.FrameOrientationHashes?.ToList(),
         FaceEmbeddings = item.Faces?.Select(f => f.Embedding).ToList(),
-        BodyEmbeddings = item.Bodies?.Select(b => b.Embedding).ToList()
+        BodyEmbeddings = item.Bodies?.Select(b => b.Embedding).ToList(),
+        PeoplePending = item.PeoplePending
     };
 }

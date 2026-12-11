@@ -119,9 +119,17 @@ public partial class MainViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsBusy))]
     private bool _isGeneratingThumbnails;
 
+    // Face/body detection requested by the grouping, running after the results are on screen.
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsBusy))]
+    private bool _isAnalyzingPeople;
+
+    private CancellationTokenSource _peopleCts = new();
+    private readonly SemaphoreSlim _peopleLock = new(1, 1);
+
     // One status line for everything slow: it pulses while any long action runs (scan, regroup,
     // sort, thumbnails) and shows the regroup message in the same box instead of a second pill.
-    public bool IsBusy => IsScanning || IsRegrouping || IsProcessing || IsGeneratingThumbnails;
+    public bool IsBusy => IsScanning || IsRegrouping || IsProcessing || IsGeneratingThumbnails || IsAnalyzingPeople;
 
     public string StatusText => IsRegrouping ? "Regrouping results..." : StatusMessage;
 
@@ -213,6 +221,11 @@ public partial class MainViewModel : ObservableObject
                 return pct is { } p ? $"Miniaturas {p}%" : "Miniaturas…";
             }
 
+            if (IsAnalyzingPeople)
+            {
+                return "Analisando pessoas…";
+            }
+
             if (IsRegrouping || IsProcessing)
             {
                 return "Comparando…";
@@ -287,7 +300,7 @@ public partial class MainViewModel : ObservableObject
                 return TaskbarItemProgressState.Normal;
             }
 
-            if (IsRegrouping || IsProcessing || IsGeneratingThumbnails)
+            if (IsRegrouping || IsProcessing || IsGeneratingThumbnails || IsAnalyzingPeople)
             {
                 return TaskbarItemProgressState.Indeterminate;
             }
@@ -299,7 +312,7 @@ public partial class MainViewModel : ObservableObject
     private static readonly HashSet<string> TaskbarSources = new()
     {
         nameof(IsScanning), nameof(IsRegrouping), nameof(IsProcessing), nameof(IsGeneratingThumbnails),
-        nameof(IsDeleting), nameof(IsProgressIndeterminate), nameof(ScanProgressCurrent), nameof(ScanProgressTotal),
+        nameof(IsAnalyzingPeople), nameof(IsDeleting), nameof(IsProgressIndeterminate), nameof(ScanProgressCurrent), nameof(ScanProgressTotal),
         nameof(DeleteProgressCurrent), nameof(DeleteProgressTotal), nameof(DeleteTaskbarState),
     };
 
@@ -1121,6 +1134,7 @@ public partial class MainViewModel : ObservableObject
         }
 
         IsScanning = true;
+        CancelPeopleAnalysis();
         _scanCts = new CancellationTokenSource();
         _scannedItemsByFolder.Clear();
         Selection.Reset();
@@ -1362,8 +1376,14 @@ public partial class MainViewModel : ObservableObject
             .Select(kv => (kv.Key, Items: kv.Value.ToList()))
             .ToList();
         var threshold = SimilarityThreshold;
+        if (onlyFolder is null)
+        {
+            // A full regroup asks again for every folder, with the new threshold.
+            CancelPeopleAnalysis();
+        }
 
         List<(string FolderPath, List<DuplicateGroup> Groups, int ItemCount)> perFolder;
+        var pendingPeople = new List<(string Folder, List<MediaItem> Photos)>();
         IsRegrouping = true;
         await _regroupLock.WaitAsync();
         try
@@ -1376,7 +1396,16 @@ public partial class MainViewModel : ObservableObject
             }
 
             perFolder = await Task.Run(() => snapshot
-                .Select(f => (f.Key, _grouper.Group(f.Items, threshold), f.Items.Count))
+                .Select(f =>
+                {
+                    var needPeople = new HashSet<MediaItem>();
+                    var groups = _grouper.Group(f.Items, threshold, needPeople);
+                    if (needPeople.Count > 0)
+                    {
+                        pendingPeople.Add((f.Key, needPeople.ToList()));
+                    }
+                    return (f.Key, groups, f.Items.Count);
+                })
                 .ToList());
         }
         catch (Exception ex)
@@ -1464,6 +1493,67 @@ public partial class MainViewModel : ObservableObject
 
         Selection.Recompute(FolderResults.SelectMany(f => f.Groups).SelectMany(g => g.Items).Distinct());
         OnPropertyChanged(nameof(HasAnyResults));
+
+        // The results are already on screen; if some people detection can still change them,
+        // run it and group again (the second pass finds those photos already analysed).
+        if (pendingPeople.Count > 0 && await AnalyzePeopleAsync(pendingPeople) && myVersion == _regroupRequestVersion)
+        {
+            await RebuildResultsFromMemoryAsync(onlyFolder);
+        }
+    }
+
+    private void CancelPeopleAnalysis()
+    {
+        _peopleCts.Cancel();
+        _peopleCts = new CancellationTokenSource();
+    }
+
+    /// <summary>Returns false when a newer request replaced this one. Stopping a scan throws,
+    /// like the rest of the scan.</summary>
+    private async Task<bool> AnalyzePeopleAsync(List<(string Folder, List<MediaItem> Photos)> pending)
+    {
+        var scanToken = _scanCts?.Token ?? CancellationToken.None;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_peopleCts.Token, scanToken);
+        var previousStatus = StatusMessage;
+        var status = previousStatus;
+        var lockTaken = false;
+        try
+        {
+            await _peopleLock.WaitAsync(linked.Token);
+            lockTaken = true;
+            IsAnalyzingPeople = true;
+
+            var total = pending.Sum(p => p.Photos.Count);
+            var before = 0;
+            foreach (var (folder, photos) in pending)
+            {
+                var offset = before;
+                var progress = new ThrottledProgress<ScanProgress>(
+                    p => StatusMessage = status = $"Analisando pessoas... {offset + p.FilesDone} de {total} fotos",
+                    p => p.FilesDone >= p.FilesTotal);
+                StatusMessage = status = $"Analisando pessoas... {offset} de {total} fotos";
+                var token = linked.Token;
+                await Task.Run(() => _scanPipeline.AnalyzePeopleAsync(folder, photos, progress, token), token);
+                before += photos.Count;
+            }
+            return true;
+        }
+        catch (OperationCanceledException) when (!scanToken.IsCancellationRequested)
+        {
+            return false;
+        }
+        finally
+        {
+            if (lockTaken)
+            {
+                IsAnalyzingPeople = false;
+                _peopleLock.Release();
+            }
+            if (StatusMessage == status)
+            {
+                StatusMessage = previousStatus;
+            }
+        }
     }
 
     private MediaItemViewModel CreateItemViewModel(MediaItem item, string folderPath)

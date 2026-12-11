@@ -119,7 +119,7 @@ public sealed class ScanPipeline : IDisposable
                     var (path, kind) = files[i];
                     results[i] = await ExtractOrLogAsync(
                         path, kind, cached, ct, _imageReader, _histogramComparer, _videoMetadataReader, _frameExtractor,
-                        _faceRecognizer, _personDetector, _personClusterStore, folderPath, collidingSizes);
+                        _personClusterStore, folderPath, collidingSizes);
                     var d = Interlocked.Increment(ref done);
                     progress?.Report(new ScanProgress(d, files.Count));
                     SaveIfDue();
@@ -137,7 +137,7 @@ public sealed class ScanPipeline : IDisposable
                     var (path, kind) = files[i];
                     results[i] = await ExtractOrLogAsync(
                         path, kind, cached, ct, _imageReader, _histogramComparer, _videoMetadataReader, _frameExtractor,
-                        _faceRecognizer, _personDetector, _personClusterStore, folderPath, collidingSizes);
+                        _personClusterStore, folderPath, collidingSizes);
                     var d = Interlocked.Increment(ref done);
                     progress?.Report(new ScanProgress(d, files.Count));
                     SaveIfDue();
@@ -163,6 +163,72 @@ public sealed class ScanPipeline : IDisposable
     }
 
     /// <summary>
+    /// Detects faces (or bodies, when no face shows) in the photos the grouping asked about and
+    /// saves them in the folder cache. Stopping keeps what was already analysed.
+    /// </summary>
+    public async Task AnalyzePeopleAsync(
+        string folderPath, IReadOnlyList<MediaItem> photos, IProgress<ScanProgress>? progress, CancellationToken ct)
+    {
+        var done = 0;
+        var analyzed = new System.Collections.Concurrent.ConcurrentBag<MediaItem>();
+        try
+        {
+            await Parallel.ForEachAsync(
+                photos,
+                new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount - 1),
+                    CancellationToken = ct
+                },
+                (item, _) =>
+                {
+                    DetectPeople(item);
+                    ResolveClusters(item, folderPath, _personClusterStore);
+                    item.PeoplePending = false;
+                    analyzed.Add(item);
+                    progress?.Report(new ScanProgress(Interlocked.Increment(ref done), photos.Count));
+                    return ValueTask.CompletedTask;
+                });
+        }
+        finally
+        {
+            try
+            {
+                _cache.Update(folderPath, analyzed);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                AppLogger.Error(nameof(ScanPipeline), nameof(AnalyzePeopleAsync), $"Could not save people of '{folderPath}'.", ex);
+            }
+        }
+    }
+
+    private void DetectPeople(MediaItem item)
+    {
+        try
+        {
+            var faces = _faceRecognizer.DetectFaces(item.FullPath);
+            if (faces.Count > 0)
+            {
+                item.Faces = faces.ToList();
+                return;
+            }
+
+            // Fallback signal only when no face is visible at all.
+            var bodies = _personDetector.DetectPersons(item.FullPath);
+            if (bodies.Count > 0)
+            {
+                item.Bodies = bodies.ToList();
+            }
+        }
+        catch (Exception ex)
+        {
+            // Person recognition is a corroborating signal, not a required one.
+            AppLogger.Error(nameof(ScanPipeline), nameof(DetectPeople), $"People detection failed for '{item.FullPath}'.", ex);
+        }
+    }
+
+    /// <summary>
     /// Wraps <see cref="ExtractAsync"/> so a bug or a corrupt/unreadable file crashing
     /// the extraction of ONE item logs the failure and is skipped (already tolerated
     /// downstream via the null-filtering in <see cref="ScanFolderAsync"/>), instead of
@@ -172,14 +238,13 @@ public sealed class ScanPipeline : IDisposable
         string path, MediaKind kind, Dictionary<string, CachedMediaItem> cached, CancellationToken ct,
         ImageMetadataReader imageReader, HsvHistogramComparer histogramComparer,
         FfProbeMetadataReader videoMetadataReader, FfmpegFrameExtractor frameExtractor,
-        OpenCvFaceRecognizer faceRecognizer, HogPersonDetector personDetector,
         SqlitePersonClusterStore personClusterStore, string folderPath, HashSet<long> collidingSizes)
     {
         try
         {
             return await ExtractAsync(
                 path, kind, cached, ct, imageReader, histogramComparer, videoMetadataReader, frameExtractor,
-                faceRecognizer, personDetector, personClusterStore, folderPath, collidingSizes);
+                personClusterStore, folderPath, collidingSizes);
         }
         catch (OperationCanceledException)
         {
@@ -196,7 +261,6 @@ public sealed class ScanPipeline : IDisposable
         string path, MediaKind kind, Dictionary<string, CachedMediaItem> cached, CancellationToken ct,
         ImageMetadataReader imageReader, HsvHistogramComparer histogramComparer,
         FfProbeMetadataReader videoMetadataReader, FfmpegFrameExtractor frameExtractor,
-        OpenCvFaceRecognizer faceRecognizer, HogPersonDetector personDetector,
         SqlitePersonClusterStore personClusterStore, string folderPath, HashSet<long> collidingSizes)
     {
         FileInfo info;
@@ -253,9 +317,6 @@ public sealed class ScanPipeline : IDisposable
         int? audioSampleRateHz = null;
         long? audioBitRateBps = null;
         IReadOnlyList<ulong[]>? frameOrientationHashes = null;
-        List<FaceDetection>? faces = null;
-        List<PersonDetection>? bodies = null;
-
         if (kind == MediaKind.Photo)
         {
             var signals = imageReader.TryRead(path);
@@ -274,29 +335,6 @@ public sealed class ScanPipeline : IDisposable
             catch (Exception ex) when (ex is IOException or OpenCvSharp.OpenCVException)
             {
                 histogram = null;
-            }
-
-            try
-            {
-                var detectedFaces = faceRecognizer.DetectFaces(path);
-                if (detectedFaces.Count > 0)
-                {
-                    faces = detectedFaces.ToList();
-                }
-                else
-                {
-                    // Fallback signal only when no face is visible at all.
-                    var detectedBodies = personDetector.DetectPersons(path);
-                    if (detectedBodies.Count > 0)
-                    {
-                        bodies = detectedBodies.ToList();
-                    }
-                }
-            }
-            catch (Exception)
-            {
-                // Person recognition is a corroborating signal, not a required one —
-                // never let a detection failure fail the whole scan.
             }
         }
         else
@@ -339,8 +377,8 @@ public sealed class ScanPipeline : IDisposable
             OrientationHashes = orientationHashes,
             FrameOrientationHashes = frameOrientationHashes,
             HsvHistogram = histogram,
-            Faces = faces,
-            Bodies = bodies
+            // Rostos e corpos só são detectados depois, se puderem mudar o agrupamento.
+            PeoplePending = kind == MediaKind.Photo
         };
 
         ResolveClusters(item, folderPath, personClusterStore);

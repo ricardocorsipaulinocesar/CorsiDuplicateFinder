@@ -9,7 +9,7 @@ namespace CorsiDuplicate.Core.Grouping;
 /// </summary>
 public sealed class ExactHashGrouper : IGroupingStrategy
 {
-    public List<DuplicateGroup> Group(IReadOnlyList<MediaItem> items, double threshold)
+    public List<DuplicateGroup> Group(IReadOnlyList<MediaItem> items, double threshold, ICollection<MediaItem>? needPeople = null)
     {
         var groups = new List<DuplicateGroup>();
 

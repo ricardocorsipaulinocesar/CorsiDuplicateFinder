@@ -36,8 +36,10 @@ public sealed class MediaItem
 
     // Person recognition (Phase 7): face embeddings are the strong identity signal;
     // body embeddings are only consulted as a fallback when no face was detected.
-    public IReadOnlyList<FaceDetection>? Faces { get; init; }
-    public IReadOnlyList<PersonDetection>? Bodies { get; init; }
+    // Detected only when it can change a grouping result; PeoplePending says it has not run yet.
+    public IReadOnlyList<FaceDetection>? Faces { get; set; }
+    public IReadOnlyList<PersonDetection>? Bodies { get; set; }
+    public bool PeoplePending { get; set; }
 
     // Video scene sequence (one hash per second), filled after the scan for videos that
     // might have a duplicate. SceneCheckDone says that step ran: a video without a

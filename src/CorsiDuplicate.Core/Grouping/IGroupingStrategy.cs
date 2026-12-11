@@ -9,5 +9,7 @@ public interface IGroupingStrategy
     /// the "no cross-folder matching" constraint is enforced by callers invoking
     /// this once per folder, not by this method itself.
     /// </summary>
-    List<DuplicateGroup> Group(IReadOnlyList<MediaItem> items, double threshold);
+    /// <param name="needPeople">When given, receives the photos whose people detection could
+    /// change this grouping and has not run yet.</param>
+    List<DuplicateGroup> Group(IReadOnlyList<MediaItem> items, double threshold, ICollection<MediaItem>? needPeople = null);
 }

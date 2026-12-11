@@ -59,6 +59,22 @@ public static class CombinedSimilarityScorer
 
     private const double PersonCorroborationBoost = 10.0;
 
+    /// <summary>
+    /// Diz se vale a pena detectar pessoas nas fotos deste par: só quando o bônus de "mesma
+    /// pessoa" pode fazer o par alcançar o limite (ou mudar o percentual mostrado de quem já alcançou).
+    /// </summary>
+    public static bool NeedsPeople(MediaItem a, MediaItem b, double similarity, double thresholdPercent) =>
+        a.Kind == MediaKind.Photo && b.Kind == MediaKind.Photo
+        && (a.PeoplePending || b.PeoplePending)
+        && MayHavePeople(a) && MayHavePeople(b)
+        && similarity > PersonCorroborationFloor && similarity < PersonCorroborationCeiling
+        && thresholdPercent <= PersonCorroborationCeiling
+        && similarity >= thresholdPercent - PersonCorroborationBoost;
+
+    // Uma foto já analisada sem ninguém nunca vai ter pessoa em comum com outra.
+    private static bool MayHavePeople(MediaItem item) =>
+        item.PeoplePending || item.Faces is { Count: > 0 } || item.Bodies is { Count: > 0 };
+
     public static double Similarity(
         MediaItem a,
         MediaItem b,
